@@ -29,6 +29,7 @@ printf "${Y}whoami: %s   groups: %s   deep=%s${X}\n" "$ME" "$MYGROUPS" "$DEEP"
 sec "OS / kernel (version -> match exploits offline)"
 note "$(cat /etc/os-release 2>/dev/null | grep -E '^(PRETTY_NAME|VERSION)=' | tr '\n' ' ')"
 note "kernel: $(uname -a)"
+note "package inventory: run with --deep to dump dpkg/rpm versions for offline CVE matching (linux-exploit-suggester)"
 # in-container?
 if [ -f /.dockerenv ] || grep -qiE 'docker|lxc|kubepods' /proc/1/cgroup 2>/dev/null; then hit CONTAINER "inside a container (dockerenv/cgroup) - escape target, check docker.sock / caps / mounts"; fi
 if [ -r /run/secrets/kubernetes.io/serviceaccount/token ] || [ -r /var/run/secrets/kubernetes.io/serviceaccount/token ]; then hit K8S "readable Kubernetes service-account token present"; fi
@@ -133,20 +134,56 @@ sec "Sensitive files (passwd/shadow/sudoers)"
 [ -r /etc/shadow ]  && hit SHADOW "/etc/shadow is READABLE -> dump + crack (unshadow | john)"
 [ -w /etc/sudoers ] && hit SUDO "/etc/sudoers is WRITABLE -> grant yourself ALL"
 awk -F: '($2!="x"&&$2!="*"&&$2!="!"&&$2!=""){print}' /etc/passwd 2>/dev/null | grep -q . && hit PASSWD "/etc/passwd contains inline password hashes -> crack them"
+# backup copies of sensitive files
+ls -la /var/backups 2>/dev/null | grep -iE 'shadow|passwd|group|gshadow' | while read -r l; do note "/var/backups: $l"; done
+for b in /var/backups/shadow.bak /var/backups/passwd.bak /var/backups/gshadow.bak /etc/shadow- /etc/passwd- /etc/shadow.bak /etc/passwd.bak; do
+  [ -r "$b" ] && hit SHADOW "readable sensitive backup: $b -> may contain hashes"
+done
 
 # ================= NFS / LOGROTATE / TMUX =================
 sec "NFS / logrotate / tmux"
 grep -s no_root_squash /etc/exports 2>/dev/null | grep -v '^#' | while read -r l; do hit NFS "no_root_squash export: $l -> mount, drop a SUID root binary (cheatsheet NFS)"; done
 LR=$(logrotate --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
 [ -n "$LR" ] && note "logrotate $LR (logrotten: 3.8.6/3.11.0/3.15.0/3.18.0 and nearby vulnerable)"
+# the real precondition: a log file logrotate rotates (as root) that YOU can write
+for cfg in /etc/logrotate.conf $(ls /etc/logrotate.d/* 2>/dev/null); do
+  [ -r "$cfg" ] || continue
+  for lg in $(grep -hE '^[[:space:]]*/' "$cfg" 2>/dev/null | grep -oE '/[^ {"]+'); do
+    for f in $lg; do [ -e "$f" ] && [ -w "$f" ] && hit LOGROTATE "writable log rotated by logrotate: $f -> logrotten (logrotate runs as root)"; done
+  done
+done
 ps -eo user,args 2>/dev/null | grep '[t]mux' | grep -q '^root' && hit TMUX "root-owned tmux running -> attach via its -S socket (cheatsheet Tmux hijack)"
 
 # ================= SHARED-OBJECT / RUNPATH (SUID) =================
-sec "SUID binaries with writable RUNPATH (.so hijack)"
+sec "SUID .so hijack (writable RUNPATH + missing/'not found' libs)"
 for f in $(find / -perm -4000 -type f 2>/dev/null); do
   rp=$(readelf -d "$f" 2>/dev/null | grep -E 'R(UN)?PATH' | grep -oE '\[[^]]+\]' | tr -d '[]')
-  [ -z "$rp" ] && continue
-  IFS=':' ; for d in $rp; do [ -d "$d" ] && [ -w "$d" ] && hit SO "SUID $f has WRITABLE RUNPATH $d -> plant .so (cheatsheet 3.1)"; done; unset IFS
+  wdir=""
+  if [ -n "$rp" ]; then IFS=':'; for d in $rp; do [ -d "$d" ] && [ -w "$d" ] && { hit SO "SUID $f WRITABLE RUNPATH $d -> plant .so (cheatsheet 3.1)"; wdir="$d"; }; done; unset IFS; fi
+  # missing libs = phantom .so: name the exact lib to plant (Linux twin of the Windows phantom-DLL check)
+  for m in $(ldd "$f" 2>/dev/null | awk '/not found/{print $1}'); do
+    if [ -n "$wdir" ]; then hit SO "SUID $f missing lib '$m' + writable RUNPATH $wdir -> plant $wdir/$m (phantom .so = root)"
+    else hit SO "SUID $f missing lib '$m' -> plantable if any search dir (RUNPATH=$rp / LD paths / \$ORIGIN) is writable"; fi
+  done
+done
+
+# ================= PYTHON MODULE HIJACK via sudo (3.4 / 3.5) =================
+sec "Python module hijack (sudo python <script>.py)"
+echo "$SUDOL" | grep -iq python && echo "$SUDOL" | grep -iE 'python' | grep -oE '/[^ ]+\.py' | sort -u | while read -r sp; do
+  [ -w "$sp" ] && hit PYHIJACK "sudo-run script WRITABLE: $sp -> edit it directly (cheatsheet 3.4)"
+  sd=$(dirname "$sp"); [ -n "$sd" ] && [ -w "$sd" ] && hit PYHIJACK "dir of sudo-run script writable: $sd -> replace $sp"
+  if [ -r "$sp" ]; then
+    for mod in $(grep -oE '^[[:space:]]*(import|from)[[:space:]]+[a-zA-Z0-9_]+' "$sp" 2>/dev/null | awk '{print $NF}' | sort -u); do
+      org=$(python3 -c "import importlib.util as u;s=u.find_spec('$mod');print(s.origin if s and s.origin else '')" 2>/dev/null)
+      { [ -n "$org" ] && [ "$org" != "built-in" ]; } || continue
+      [ -w "$org" ] && hit PYHIJACK "imported module '$mod' file WRITABLE: $org (cheatsheet 3.4)"
+      md=$(dirname "$org"); [ -w "$md" ] && hit PYHIJACK "imported module '$mod' dir writable: $md -> plant $mod.py (cheatsheet 3.4)"
+    done
+  fi
+done
+# sys.path precedence (3.5) - a writable dir earlier on the path shadows a real module
+command -v python3 >/dev/null 2>&1 && python3 -c "import sys;[print(p) for p in sys.path if p]" 2>/dev/null | while read -r p; do
+  [ -d "$p" ] && [ -w "$p" ] && hit PYHIJACK "writable dir on python3 sys.path: $p -> shadow a module (cheatsheet 3.5)"
 done
 
 # ================= FAST CRED SPOTS =================
@@ -154,6 +191,12 @@ sec "Quick cred spots (use --deep for full crawl)"
 for h in /root /home/*; do [ -r "$h/.ssh" ] && ls "$h/.ssh"/id_* >/dev/null 2>&1 && hit CREDS "readable SSH keys in $h/.ssh"; done
 for hf in /root/.bash_history /home/*/.bash_history; do [ -r "$hf" ] && [ -s "$hf" ] && hit CREDS "readable shell history: $hf"; done
 find / -maxdepth 4 -name 'authorized_keys' -readable 2>/dev/null | while read -r k; do note "authorized_keys: $k"; done
+# creds passed on the command line (any user can read /proc/<pid>/cmdline)
+for c in /proc/[0-9]*/cmdline; do
+  a=$(tr '\0' ' ' < "$c" 2>/dev/null); [ -z "$a" ] && continue
+  echo "$a" | grep -qiE '(password|passwd|secret|api[_-]?key|token)=' && hit CREDS "cmdline secret: $(echo "$a" | cut -c1-150)"
+  echo "$a" | grep -qiE '(mysql|mysqldump|mariadb|mysqladmin|mongo|mongosh)([[:space:]]+[^ ]+)* -p[^[:space:]-]' && hit CREDS "db password in cmdline: $(echo "$a" | cut -c1-150)"
+done
 
 # ================= LOCAL SERVICES / PORTS =================
 sec "Listening ports (local services)"
@@ -171,6 +214,12 @@ if [ "$DEEP" = "1" ]; then
   find / -path /proc -prune -o -type d -perm -o+w -print 2>/dev/null | grep -vE '^/(tmp|var/tmp|dev|run|sys|proc)$' | head -40 | while read -r d; do note "world-writable dir: $d"; done
   note "... readable logs with creds (adm-style) ..."
   grep -rIl --exclude-dir=journal -iE 'pass(word)?|secret|token|api[_-]?key' /var/log 2>/dev/null | head -20 | while read -r f; do hit CREDS "creds in log: $f"; done
+  note "... *.bak / *.old files ..."
+  find / -path /proc -prune -o -type f \( -name '*.bak' -o -name '*.old' \) -readable -print 2>/dev/null | grep -vE '/(usr/share|snap|lib)/' | head -30 | while read -r f; do note "backup file: $f"; done
+  sec "DEEP: installed packages (versions -> offline CVE matching)"
+  if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null | sort | while read -r l; do note "$l"; done
+  elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 2>/dev/null | sort | while read -r l; do note "$l"; done
+  else note "no dpkg/rpm found"; fi
 fi
 
 # ================= SUMMARY =================
