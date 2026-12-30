@@ -203,8 +203,15 @@ foreach($s in $svcs){
             else { "$acct (named account)" }
   Note "$($s.Name)  as[$acct]  [$($s.State)/$($s.StartMode)]  $bin"
 
-  # I - overwrite the service binary
-  if($bin -and (Test-Path $bin) -and (Test-FSWritable $bin)){ Hit 'I' "service EXE writable: $bin  (svc $($s.Name), gives $payoff)" }
+  # I - writable file referenced ANYWHERE in the service command line (PowerUp Get-ModifiableServiceFile:
+  #     the binary AND any helper exe/dll/script passed in its arguments, not just the main binary)
+  $svcFiles = @(); if($bin){ $svcFiles += $bin }; $svcFiles += (Get-ArgPaths $s.PathName)
+  foreach($sf in ($svcFiles | Select-Object -Unique)){
+    if((Test-Path $sf) -and (Test-FSWritable $sf)){
+      if($sf -ieq $bin){ Hit 'I' "service EXE writable: $sf  (svc $($s.Name), gives $payoff)" }
+      else{ Hit 'I' "writable file in service args: $sf  (svc $($s.Name), gives $payoff)" }
+    }
+  }
   # N - plant a DLL in the service folder (and name the exact phantom DLL to drop)
   if($dir -and (Test-FSWritable $dir)){
     Hit 'N' "service FOLDER writable: $dir  (svc $($s.Name), gives $payoff)"
@@ -315,15 +322,36 @@ $dp = @("$env:LOCALAPPDATA\Microsoft\Credentials","$env:APPDATA\Microsoft\Creden
 foreach($p in $dp){ Get-ChildItem -Force $p -ErrorAction SilentlyContinue | ForEach-Object { Hit 'R' $_.FullName } }
 
 # ================= LOCAL-ONLY SERVICES  (S) =================
-Sec "Ports listening on 127.0.0.1 only"
+# A loopback listener only matters if it runs as SOMEONE ELSE (SYSTEM/other user) - then you talk to it
+# locally and inherit its privileges. Listeners running as YOU are not targets. So resolve the owner.
+Sec "Ports on 127.0.0.1 only  (targets = not running as you)"
+$owners = @{}
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+  try{ $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
+       if($o.ReturnValue -eq 0 -and $o.User){ $owners[[int]$_.ProcessId] = "$($o.Domain)\$($o.User)" } }catch{}
+}
+$meShort = ($id.Name -split '\\')[-1]
 $listen = netstat -ano | Select-String 'LISTENING' | Select-String '127\.0\.0\.1'
 if($listen){
   $listen | ForEach-Object {
     $c = ($_ -replace '\s+',' ').Trim() -split ' '
-    $procPid=$c[-1]; $local=$c[1]; $pname=(Get-Process -Id $procPid -ErrorAction SilentlyContinue).ProcessName
-    Hit 'S' "$local  pid $procPid ($pname)"
+    $procPid=[int]$c[-1]; $local=$c[1]; $pname=(Get-Process -Id $procPid -ErrorAction SilentlyContinue).ProcessName
+    $own = $owners[$procPid]; if(-not $own){ $own = 'SYSTEM/service (owner not readable = not yours)' }
+    if($own -match "\\$([regex]::Escape($meShort))$"){ Note "$local  $pname (pid $procPid) as $own  -> runs as YOU, not a target" }
+    else{ Hit 'S' "$local  $pname (pid $procPid)  as $own  <- OTHER account: searchsploit '$pname', try talking to it locally" }
   }
 } else { Note 'none' }
+
+# installed software + versions (the "odd software" half of card S) - cross-ref the non-Microsoft ones with searchsploit
+Sec "Installed software (versions -> searchsploit the odd/third-party ones)"
+'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+  ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } |
+  Where-Object { $_.DisplayName } |
+  Select-Object DisplayName,DisplayVersion,Publisher -Unique |
+  Sort-Object DisplayName |
+  ForEach-Object { Note ("{0,-55} {1,-18} {2}" -f $_.DisplayName, $_.DisplayVersion, $_.Publisher) }
 
 # ================= FAST CRED SPOTS  (Q/A) =================
 Sec "Quick password spots (fast; use `$Deep for full crawl)"
@@ -381,6 +409,7 @@ if($Deep){
 Sec "Old CVE preconditions"
 if(((icacls C:\Windows\System32\config\SAM 2>$null) -join '') -match 'BUILTIN\\Users:\(I\)\(RX\)'){ Hit 'T' 'HiveNightmare: SAM is readable by Users' }
 if((Get-Service Spooler -ErrorAction SilentlyContinue).Status -eq 'Running'){ Hit 'T' 'PrintNightmare: Spooler is running' }
+if(Get-Service MozillaMaintenance -ErrorAction SilentlyContinue){ Hit 'T' 'CVE-2020-0668 vehicle: Mozilla Maintenance Service present (user-startable restart vehicle) - CVE needs box UNPATCHED since Feb 2020; verify patch level offline' }
 $os = Get-CimInstance Win32_OperatingSystem
 Note "OS: $($os.Caption) build $($os.BuildNumber) $($os.OSArchitecture)"
 Note "Last hotfix: $((Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1).InstalledOn)  (compare systeminfo vs wesng offline)"
