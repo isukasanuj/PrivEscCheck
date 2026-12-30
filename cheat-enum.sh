@@ -253,8 +253,23 @@ sec "Listening ports (local services)"
 # ================= DEEP: cred / file crawl =================
 if [ "$DEEP" = "1" ]; then
   sec "DEEP: credential & world-writable crawl"
-  note "... config/secret grep (slow) ..."
-  while read -r f; do hit CREDS "secret in: $f"; done < <(grep -rIl --exclude-dir={proc,sys,snap} -iE '(password|passwd|pwd|secret|api[_-]?key|BEGIN (RSA|OPENSSH) PRIVATE KEY)' /etc /opt /srv /var/www /home 2>/dev/null | head -40)
+  # web-app / framework config files - the files a human opens by hand. Listed by path (always), with the
+  # cred lines pulled out. Covers config.php / wp-config.php / db_config.php / LocalSettings.php / .env /
+  # settings.py / parameters.yml / web.config / appsettings.json etc. across the common web roots.
+  webroots="/var/www /var/www/html /srv/www /srv/http /usr/share/nginx/html /opt /home /var/lib/tomcat* /etc/apache2 /etc/nginx"
+  credre='(db_?(pass|pwd|user|name|host)|password|passwd|pwd|secret|api[_-]?key|salt|hash|connectionstring|token)[^=:>]{0,15}[=:]'
+  while read -r f; do
+    [ -r "$f" ] || continue
+    hit CREDS "web-app config (read it): $f"
+    grep -niE "$credre" "$f" 2>/dev/null | head -8 | while read -r l; do note "      $l"; done
+  done < <(find $webroots -maxdepth 6 -type f \( \
+      -iname '*config*.php' -o -iname 'LocalSettings.php' -o -iname 'settings*.php' -o -iname 'db*.php' \
+      -o -iname 'database.php' -o -iname 'conn*.php' -o -iname 'connection.php' -o -iname 'secret*.php' \
+      -o -iname 'cred*.php' -o -iname 'env.php' -o -iname 'parameters.php' \
+      -o -iname '.env' -o -iname '.env.*' -o -iname '*.env' -o -iname 'config.ini' -o -iname 'database.ini' \
+      -o -iname 'parameters.y*ml' -o -iname 'database.y*ml' -o -iname 'secrets.y*ml' -o -iname 'application.y*ml' -o -iname 'application.properties' \
+      -o -iname 'web.config' -o -iname 'appsettings*.json' -o -iname 'config.json' -o -iname 'settings.py' -o -iname 'config.py' \
+    \) 2>/dev/null | head -60)
   note "... writable files owned by root (highest value) ..."
   while read -r f; do hit WRITABLE "root-owned world-writable file: $f"; done < <(find / -path /proc -prune -o -type f -perm -o+w -user root -print 2>/dev/null | grep -vE '^/(sys|proc)' | head -40)
   note "... world-writable directories ..."
@@ -263,6 +278,18 @@ if [ "$DEEP" = "1" ]; then
   while read -r f; do hit CREDS "creds in log: $f"; done < <(grep -rIl --exclude-dir=journal -iE 'pass(word)?|secret|token|api[_-]?key' /var/log 2>/dev/null | head -20)
   note "... *.bak / *.old files ..."
   find / -path /proc -prune -o -type f \( -name '*.bak' -o -name '*.old' \) -readable -print 2>/dev/null | grep -vE '/(usr/share|snap|lib)/' | head -30 | while read -r f; do note "backup file: $f"; done
+  # Trash (the Linux "recycle bin") - deleted files often hold creds/notes. .trashinfo gives the original
+  # path + deletion date; the matching file under files/ is the actual content you can read/copy out.
+  for t in /root/.local/share/Trash /home/*/.local/share/Trash; do
+    [ -d "$t/files" ] || continue
+    for info in "$t/info/"*.trashinfo; do
+      [ -f "$info" ] || continue
+      orig=$(grep -a '^Path=' "$info" 2>/dev/null | head -1 | cut -d= -f2-)
+      when=$(grep -a '^DeletionDate=' "$info" 2>/dev/null | head -1 | cut -d= -f2-)
+      base=$(basename "$info" .trashinfo)
+      hit CREDS "trash: ${orig:-$base} (deleted ${when:-?})  [content: $t/files/$base]"
+    done
+  done
   sec "DEEP: installed packages (versions -> offline CVE matching)"
   if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null | sort | while read -r l; do note "$l"; done
   elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 2>/dev/null | sort | while read -r l; do note "$l"; done
