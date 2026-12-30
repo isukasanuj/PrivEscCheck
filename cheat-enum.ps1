@@ -455,36 +455,98 @@ if((reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" 2>$nu
 # ================= DEEP CRED / SECRET HUNT  (Q/R/A) =================
 if($Deep){
   Sec "DEEP: credential & secret hunt"
-  # secret-ish files across user dirs + web roots
-  $roots = @('C:\Users','C:\inetpub','C:\xampp','C:\wamp','C:\wamp64','C:\apache','C:\tomcat','C:\ProgramData')
-  $inc = '*.config','*.ini','*.xml','*.txt','*.ps1','*.psd1','*.bat','*.cmd','*.vbs','*.kdbx','*.rdp','*.ppk','*.vnc','*.gpg','*.pfx','*.key','*.pem','*.git-credentials','*.sqlite','*.yml','*.yaml','*.env'
-  Get-ChildItem $roots -Recurse -Force -Include $inc -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty FullName | ForEach-Object { Hit 'Q' "file: $_" }
-  # grep config/code for secrets
-  Note '... grepping configs for password/secret/connectionString (slow) ...'
-  Get-ChildItem 'C:\inetpub','C:\xampp','C:\wamp','C:\wamp64','C:\Users','C:\ProgramData' -Recurse -Force -Include web.config,*.config,*.php,*.ini,*.xml,*.ps1,*.yml,*.yaml,*.env -ErrorAction SilentlyContinue |
-    Select-String -Pattern 'password|passwd|pwd|secret|api[_-]?key|connectionString|BEGIN (RSA|OPENSSH) PRIVATE KEY' -ErrorAction SilentlyContinue |
-    ForEach-Object { Hit 'Q' "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-  # grep PowerShell transcripts for secrets, and script-block logging (event 4104)
+
+  # 1) WEB-APP / framework config files (xampp/wamp/inetpub/htdocs) = where DB creds live. Named files only,
+  #    and a pattern that catches dbpass/dbuser/$CFG->dbpass/DB_PASSWORD/hash/salt - not just literal 'password'.
+  $webRoots = 'C:\xampp','C:\wamp','C:\wamp64','C:\laragon','C:\mamp','C:\bitnami','C:\inetpub','C:\Apache24','C:\tomcat','C:\htdocs','C:\www','C:\web','C:\sites'
+  $cfgNames = @(
+    # PHP: WordPress / Joomla / Drupal / Magento / MediaWiki / phpMyAdmin / Laravel / CI / Symfony / custom
+    '*config*.php','config.inc.php','wp-config.php','configuration.php','LocalSettings.php','settings*.php',
+    'db*.php','database.php','conn*.php','connection.php','secret*.php','cred*.php','env.php','parameters.php','settings.inc.php',
+    # dotenv / ini / yaml / properties
+    '.env*','*.env','config.ini','db*.ini','database.ini','parameters.y*ml','database.y*ml','secrets.y*ml','credentials.y*ml*','application.y*ml','application.properties',
+    # .NET / Java / Node / Python / Ruby
+    'web.config','appsettings*.json','config.json','local.xml','context.xml','server.xml','standalone.xml','ormconfig.json','knexfile.js','settings.py','config.py'
+  )
+  # match a credential KEY followed (within a few chars, to allow ['x'] / -> / spaces) by an = : or >
+  # assignment - so we catch  $CFG->dbpass = 'x'  /  ['password'] = 'x'  /  DB_PASSWORD=x  /  password: x
+  # but NOT the bare word "password" in a form label, lang string or admin_setting_configpassword(...) call.
+  $credRe = '(?i)(db[_]?(pass|pwd|user|name|host)|password|passwd|pwd|secret|api[_-]?key|salt|hash|connectionstring|token)[^=:>\n]{0,15}[=:]'
+  # ALWAYS list every app config found (you open these by hand regardless), and pull the cred lines if present.
+  # -Depth keeps it to app-root configs (htdocs\app\config.php), not every plugin's settings.php deep in the tree.
+  Get-ChildItem $webRoots -Recurse -Depth 5 -Force -Include $cfgNames -ErrorAction SilentlyContinue | ForEach-Object {
+    Hit 'Q' "web-app config (read it): $($_.FullName)"
+    Select-String -Path $_.FullName -Pattern $credRe -ErrorAction SilentlyContinue | Select-Object -First 8 |
+      ForEach-Object { Note "      line $($_.LineNumber): $($_.Line.Trim())" }
+  }
+
+  # 2) files a HUMAN checks by hand - specific known spots only, listed by path (no broad scanning)
+  # 2a) key / credential files in user profiles + ProgramData
+  $inc = '*.kdbx','*.rdp','*.ppk','*.vnc','*.pfx','*.key','*.pem','*.ovpn','*.gpg','*.git-credentials','id_rsa','id_dsa'
+  Get-ChildItem 'C:\Users','C:\ProgramData' -Recurse -Force -Include $inc -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty FullName | ForEach-Object { Hit 'Q' "key/cred file: $_" }
+  # 2b) notes on Desktop / Documents / Downloads whose NAME looks like creds/notes
+  Get-ChildItem 'C:\Users\*\Desktop','C:\Users\*\Documents','C:\Users\*\Downloads' -Recurse -Force -Include '*.txt','*.csv','*.xlsx','*.docx','*.one','*.rtf','*.kdbx' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '(?i)pass|cred|secret|login|account|vault|backup|todo|note|admin' } |
+    Select-Object -ExpandProperty FullName | ForEach-Object { Hit 'Q' "note to read: $_" }
+  # 2c) PowerShell console history (per user) - show only the cred-ish lines
+  Get-ChildItem 'C:\Users\*\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    $m = Select-String -Path $_.FullName -Pattern '(?i)password|passwd|-AsPlainText|convertto-securestring|net user |net localgroup|mysql.*-p|psql.*-W|runas|cmdkey|secret|token|-pw ' -ErrorAction SilentlyContinue | Select-Object -First 10
+    Hit 'Q' "PS history: $($_.FullName)"
+    $m | ForEach-Object { Note "      line $($_.LineNumber): $($_.Line.Trim())" }
+  }
+  # 2d) unattended-install / sysprep answer files (cleartext AdministratorPassword)
+  'C:\Windows\Panther\Unattend.xml','C:\Windows\Panther\Autounattend.xml','C:\Windows\Panther\Unattend\Unattend.xml','C:\Windows\System32\Sysprep\unattend.xml','C:\Windows\System32\Sysprep\Panther\unattend.xml','C:\unattend.xml','C:\Autounattend.xml' |
+    Where-Object { Test-Path $_ } | ForEach-Object {
+      Hit 'Q' "unattend file: $_"
+      Select-String -Path $_ -Pattern '(?i)<Password>|<Value>|AdministratorPassword|<Username>|cpassword' -ErrorAction SilentlyContinue | Select-Object -First 8 | ForEach-Object { Note "      line $($_.LineNumber): $($_.Line.Trim())" }
+    }
+  # 2e) Group Policy Preferences cpassword (AES-decryptable - works on a DC's SYSVOL too)
+  Get-ChildItem 'C:\ProgramData\Microsoft\Group Policy\History','C:\Windows\SYSVOL' -Recurse -Force -Include Groups.xml,Services.xml,ScheduledTasks.xml,Printers.xml,Drives.xml,DataSources.xml -ErrorAction SilentlyContinue | ForEach-Object {
+    $c = Select-String -Path $_.FullName -Pattern 'cpassword' -ErrorAction SilentlyContinue
+    if($c){ Hit 'Q' "GPP cpassword: $($_.FullName)"; $c | Select-Object -First 4 | ForEach-Object { Note "      $($_.Line.Trim())" } }
+  }
+  # 2f) SAM / SYSTEM / SECURITY hive backups readable as low-priv
+  'C:\Windows\Repair\SAM','C:\Windows\Repair\SYSTEM','C:\Windows\System32\config\RegBack\SAM','C:\Windows\System32\config\RegBack\SYSTEM','C:\Windows\System32\config\RegBack\SECURITY' |
+    Where-Object { Test-Path $_ } | ForEach-Object { try { ([IO.File]::OpenRead($_)).Close(); Hit 'Q' "readable hive backup: $_" } catch {} }
+
+  # 3) PowerShell transcripts + script-block logging (4104)
   Get-ChildItem $tsGlobs -Force -ErrorAction SilentlyContinue |
     Select-String -Pattern 'password|passwd|pwd|secret|convertto-securestring|-AsPlainText|api[_-]?key' -ErrorAction SilentlyContinue |
-    ForEach-Object { Hit 'Q' "transcript hit: $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+    ForEach-Object { Hit 'Q' "transcript: $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
   Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational';Id=4104} -MaxEvents 500 -ErrorAction SilentlyContinue |
     Where-Object { $_.Message -match 'password|secret|convertto-securestring|-AsPlainText|api[_-]?key' } |
     Select-Object -First 15 | ForEach-Object { Hit 'Q' ("scriptblock(4104): " + (($_.Message -split "`n")[0]).Trim()) }
-  # saved PowerShell credentials (Import-Clixml ... GetNetworkCredential().Password)
+
+  # 4) saved PowerShell credentials (Import-Clixml -> GetNetworkCredential().Password)
   Get-ChildItem 'C:\Users' -Recurse -Force -Filter *.xml -ErrorAction SilentlyContinue |
     Select-String -Pattern 'System.Management.Automation.PSCredential' -List -ErrorAction SilentlyContinue |
     ForEach-Object { Hit 'Q' "PSCredential clixml: $($_.Path)" }
-  # registry password grep
-  Note '... reg query HKLM/HKCU for "password" (slow) ...'
-  reg query HKLM /f password /t REG_SZ /s 2>$null | Select-String 'HKEY|password' | Select-Object -First 40 | ForEach-Object { Hit 'Q' ("reg: " + $_.ToString().Trim()) }
-  reg query HKCU /f password /t REG_SZ /s 2>$null | Select-String 'HKEY|password' | Select-Object -First 40 | ForEach-Object { Hit 'Q' ("reg: " + $_.ToString().Trim()) }
-  reg query HKCU\Software\SimonTatham\PuTTY\Sessions /s 2>$null | Select-String 'HostName|PortNumber|PublicKeyFile|ProxyPassword' | ForEach-Object { Hit 'Q' ("putty: " + $_.ToString().Trim()) }
-  # Wi-Fi profile names (pull keys by hand: netsh wlan show profile <SSID> key=clear)
+
+  # 5) TARGETED registry cred spots (NOT a HKLM-wide 'password' sweep - that just dumps COM class names)
+  reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" 2>$null | Select-String 'DefaultUserName|DefaultPassword|DefaultDomainName' | ForEach-Object { Hit 'Q' ("autologon: " + $_.ToString().Trim()) }
+  reg query HKCU\Software\SimonTatham\PuTTY\Sessions /s 2>$null | Select-String 'HostName|PortNumber|PublicKeyFile|ProxyUsername|ProxyPassword' | ForEach-Object { Hit 'Q' ("putty: " + $_.ToString().Trim()) }
+  foreach($vk in 'HKCU\Software\TightVNC\Server','HKLM\SOFTWARE\TightVNC\Server','HKLM\SOFTWARE\RealVNC\vncserver','HKCU\Software\ORL\WinVNC3\Password'){ reg query $vk 2>$null | Select-String 'Password|Passwd' | ForEach-Object { Hit 'Q' ("vnc: $vk " + $_.ToString().Trim()) } }
+  reg query "HKLM\SYSTEM\CurrentControlSet\Services\SNMP" /s 2>$null | Select-String 'community' | ForEach-Object { Hit 'Q' ("snmp: " + $_.ToString().Trim()) }
+
+  # 6) Wi-Fi profile names (pull keys: netsh wlan show profile <SSID> key=clear)
   (netsh wlan show profiles 2>$null) | Select-String 'All User Profile' | ForEach-Object { Hit 'Q' ("wifi: " + ($_.ToString().Split(':')[-1].Trim())) }
-  # event log creds (needs Event Log Readers / admin)
-  (wevtutil qe Security /rd:true /c:200 /f:text 2>$null) | Select-String '/user|/pass' | Select-Object -First 20 | ForEach-Object { Hit 'Q' ("evtx: " + $_.ToString().Trim()) }
+
+  # 7) RECYCLE BIN - deleted files often hold creds/notes. Each $I* holds the original name + delete time;
+  #    the matching $R* (same suffix) is the actual content you can read/copy out.
+  Get-ChildItem 'C:\$Recycle.Bin' -Force -Recurse -Filter '$I*' -ErrorAction SilentlyContinue | ForEach-Object {
+    $orig = $_.FullName; $when = $null
+    try {
+      $b = [IO.File]::ReadAllBytes($_.FullName)
+      if($b.Length -ge 28){
+        $when = [DateTime]::FromFileTime([BitConverter]::ToInt64($b,16))
+        if([BitConverter]::ToInt64($b,0) -eq 2){ $len=[BitConverter]::ToInt32($b,24); $orig=[Text.Encoding]::Unicode.GetString($b,28,($len*2-2)) }
+        else { $orig=[Text.Encoding]::Unicode.GetString($b,24,($b.Length-26)) }
+      }
+    } catch {}
+    $rpath = Join-Path $_.Directory.FullName ('$R' + $_.Name.Substring(2))
+    Hit 'Q' ("recyclebin: " + $orig + $(if($when){" (deleted $when)"}) + "  [content: $rpath]")
+  }
 }
 
 # ================= OLD CVEs  (T) =================
