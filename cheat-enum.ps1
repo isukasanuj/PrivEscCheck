@@ -532,8 +532,12 @@ if($Deep){
   # 6) Wi-Fi profile names (pull keys: netsh wlan show profile <SSID> key=clear)
   (netsh wlan show profiles 2>$null) | Select-String 'All User Profile' | ForEach-Object { Hit 'Q' ("wifi: " + ($_.ToString().Split(':')[-1].Trim())) }
 
-  # 7) RECYCLE BIN - deleted files often hold creds/notes. Each $I* holds the original name + delete time;
-  #    the matching $R* (same suffix) is the actual content you can read/copy out.
+}
+
+# ================= DEEP: RECYCLE BIN  (Q) =================
+if($Deep){
+  Sec "DEEP: Recycle Bin (deleted files)"
+  # Each $I* holds the original name + delete time; the matching $R* (same suffix) is the actual content.
   Get-ChildItem 'C:\$Recycle.Bin' -Force -Recurse -Filter '$I*' -ErrorAction SilentlyContinue | ForEach-Object {
     $orig = $_.FullName; $when = $null
     try {
