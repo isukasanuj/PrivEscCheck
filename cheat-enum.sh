@@ -11,10 +11,35 @@
 DEEP=0; [ "$1" = "--deep" ] && DEEP=1
 G="\033[32m"; Y="\033[33m"; C="\033[36m"; D="\033[90m"; R="\033[31m"; X="\033[0m"
 HITS=""
-sec(){ printf "\n${C}==== %s ====${X}\n" "$1"; }
+sec(){ printf "\n\n${C}==== %s ====${X}\n\n" "$1"; }
 hit(){ printf "  ${G}[%s] %s${X}\n" "$1" "$2"; HITS="$HITS $1"; }
 note(){ printf "  ${D}%s${X}\n" "$1"; }
 warn(){ printf "  ${R}%s${X}\n" "$1"; }
+gap(){ printf "\n"; }
+# one-line action per tag, for the summary
+label(){ case "$1" in
+  SUDO) echo "sudo -l: GTFOBins / NOPASSWD / writable sudoers -> root";;
+  SUID) echo "GTFOBins SUID binary -> root";;
+  CAP)  echo "file capability (cap_setuid/dac_*) -> root";;
+  GROUP)echo "privileged group (docker/lxd/disk/adm) -> root";;
+  DOCKER)echo "writable docker socket -> root via container";;
+  SHADOW)echo "/etc/shadow readable/writable or backup -> crack/overwrite";;
+  PASSWD)echo "/etc/passwd writable or inline hashes -> add root user";;
+  CRON) echo "writable script/dir a root cron runs -> inject payload";;
+  SO)   echo "SUID .so hijack (writable RUNPATH / missing lib)";;
+  PYHIJACK)echo "sudo python: writable module / sys.path -> root";;
+  LDPRELOAD)echo "sudo env_keep LD_PRELOAD -> root.so";;
+  LDPATH)echo "sudo env_keep LD_LIBRARY_PATH -> lib hijack";;
+  PYPATH)echo "sudo keeps PYTHONPATH/SETENV -> module hijack";;
+  SGID) echo "GTFOBins SGID binary";;
+  NFS)  echo "no_root_squash export -> drop a SUID root binary";;
+  LOGROTATE)echo "writable log + logrotate(root) -> logrotten";;
+  TMUX) echo "root tmux socket -> attach";;
+  WRITABLE)echo "root-owned world-writable file";;
+  CREDS)echo "creds in keys/history/cmdline/configs -> reuse (then sudo/su)";;
+  CONTAINER)echo "inside a container - escape target (sock/caps/mounts)";;
+  K8S)  echo "readable Kubernetes service-account token";;
+  *) echo "";; esac; }
 ME=$(id -un 2>/dev/null); MYGROUPS=$(id -Gn 2>/dev/null)
 
 # GTFOBins binaries abusable via SUID or sudo (offline subset - the ones that actually come up)
@@ -22,8 +47,26 @@ GTFO="aa-exec ab agetty alpine ar aria2c arj arp as ascii-xfr ash aspell atobm a
 # standard SUID that ship with the OS - not a finding on their own (reduces noise)
 STDSUID="su sudo mount umount passwd chsh chfn newgrp gpasswd ping ping6 fusermount fusermount3 ntfs-3g dbus-daemon-launch-helper polkit-agent-helper-1 ssh-keysign Xorg snap-confine unix_chkpwd pam_timestamp_check at expiry chage"
 
+printf "$Y"; cat <<'EOF'
+          _____________
+         |   isuk4     |
+         |_____________|
+                |
+         .------'------.
+        /   (o)   (o)   \
+       |       <>        |
+        \    cheat-enum  /
+         '-------------'
+         /  \       /  \
+        |__|         |__|
+        capybara privesc
+EOF
+printf "$X"
 printf "${Y}whoami: %s   groups: %s   deep=%s${X}\n" "$ME" "$MYGROUPS" "$DEEP"
 [ "$(id -u)" = "0" ] && warn "You are UID 0 (root). Writable/SUID results reflect root - run as the low-priv user you're escalating FROM."
+printf "${D}KEY: green [X] = exploitable finding (work it)  |  grey = context/info, not a finding${X}\n"
+# cache the SUID list ONCE (used by the SUID, pkexec and .so-hijack checks - one filesystem walk, not three)
+SUIDS=$(find / -perm -4000 -type f 2>/dev/null)
 
 # ================= OS / KERNEL =================
 sec "OS / kernel (version -> match exploits offline)"
@@ -60,7 +103,7 @@ fi
 sec "SUID / SGID binaries"
 HASH=$(command -v sha256sum || command -v md5sum || command -v sha1sum)
 nonstd=""
-for f in $(find / -perm -4000 -type f 2>/dev/null); do
+for f in $SUIDS; do
   b=$(basename "$f")
   if echo " $STDSUID " | grep -q " $b "; then continue   # expected default (su/sudo/mount/passwd...), skip
   elif echo " $GTFO " | grep -q " $b "; then hit SUID "GTFOBins SUID: $f -> gtfobins.github.io/gtfobins/$b (suid method = root)"
@@ -79,7 +122,7 @@ for f in $nonstd; do
   if [ -n "$m" ]; then hit SUID "RENAMED GTFOBins SUID: $f = copy of '$m' -> gtfobins.github.io/gtfobins/$m (suid method = root)"
   else warn "non-detected SUID - verify manually (custom binary; test for cmd-exec/file-read/write): $f"; fi
 done
-find / -perm -4000 -type f 2>/dev/null | grep -q '/pkexec$' && hit SUID "pkexec is SUID -> PwnKit (CVE-2021-4034) if unpatched polkit"
+echo "$SUIDS" | grep -q '/pkexec$' && hit SUID "pkexec is SUID -> PwnKit (CVE-2021-4034) if unpatched polkit"
 # SGID GTFOBins
 for f in $(find / -perm -2000 -type f 2>/dev/null); do
   b=$(basename "$f"); echo " $GTFO " | grep -q " $b " && hit SGID "GTFOBins SGID: $f -> gtfobins.github.io/gtfobins/$b"
@@ -87,7 +130,8 @@ done
 
 # ================= CAPABILITIES =================
 sec "File capabilities"
-getcap -r / 2>/dev/null | while read -r line; do
+# process substitution (not a pipe) so hit's HITS update survives into the SUMMARY
+while read -r line; do
   case "$line" in
     *cap_setuid*|*cap_setgid*) hit CAP "$line  -> setuid(0) via this binary = root" ;;
     *cap_dac_override*|*cap_dac_read_search*) hit CAP "$line  -> read/overwrite any file (e.g. /etc/shadow)" ;;
@@ -95,7 +139,7 @@ getcap -r / 2>/dev/null | while read -r line; do
     *cap_chown*|*cap_fowner*) hit CAP "$line  -> change ownership/perms of any file" ;;
     *) note "$line" ;;
   esac
-done
+done < <(getcap -r / 2>/dev/null)
 
 # ================= PRIVILEGED GROUPS =================
 sec "Privileged group membership"
@@ -142,7 +186,7 @@ done
 
 # ================= NFS / LOGROTATE / TMUX =================
 sec "NFS / logrotate / tmux"
-grep -s no_root_squash /etc/exports 2>/dev/null | grep -v '^#' | while read -r l; do hit NFS "no_root_squash export: $l -> mount, drop a SUID root binary (cheatsheet NFS)"; done
+while read -r l; do hit NFS "no_root_squash export: $l -> mount, drop a SUID root binary (cheatsheet NFS)"; done < <(grep -s no_root_squash /etc/exports 2>/dev/null | grep -v '^#')
 LR=$(logrotate --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
 [ -n "$LR" ] && note "logrotate $LR (logrotten: 3.8.6/3.11.0/3.15.0/3.18.0 and nearby vulnerable)"
 # the real precondition: a log file logrotate rotates (as root) that YOU can write
@@ -156,7 +200,7 @@ ps -eo user,args 2>/dev/null | grep '[t]mux' | grep -q '^root' && hit TMUX "root
 
 # ================= SHARED-OBJECT / RUNPATH (SUID) =================
 sec "SUID .so hijack (writable RUNPATH + missing/'not found' libs)"
-for f in $(find / -perm -4000 -type f 2>/dev/null); do
+for f in $SUIDS; do
   rp=$(readelf -d "$f" 2>/dev/null | grep -E 'R(UN)?PATH' | grep -oE '\[[^]]+\]' | tr -d '[]')
   wdir=""
   if [ -n "$rp" ]; then IFS=':'; for d in $rp; do [ -d "$d" ] && [ -w "$d" ] && { hit SO "SUID $f WRITABLE RUNPATH $d -> plant .so (cheatsheet 3.1)"; wdir="$d"; }; done; unset IFS; fi
@@ -169,22 +213,26 @@ done
 
 # ================= PYTHON MODULE HIJACK via sudo (3.4 / 3.5) =================
 sec "Python module hijack (sudo python <script>.py)"
-echo "$SUDOL" | grep -iq python && echo "$SUDOL" | grep -iE 'python' | grep -oE '/[^ ]+\.py' | sort -u | while read -r sp; do
-  [ -w "$sp" ] && hit PYHIJACK "sudo-run script WRITABLE: $sp -> edit it directly (cheatsheet 3.4)"
-  sd=$(dirname "$sp"); [ -n "$sd" ] && [ -w "$sd" ] && hit PYHIJACK "dir of sudo-run script writable: $sd -> replace $sp"
-  if [ -r "$sp" ]; then
-    for mod in $(grep -oE '^[[:space:]]*(import|from)[[:space:]]+[a-zA-Z0-9_]+' "$sp" 2>/dev/null | awk '{print $NF}' | sort -u); do
-      org=$(python3 -c "import importlib.util as u;s=u.find_spec('$mod');print(s.origin if s and s.origin else '')" 2>/dev/null)
-      { [ -n "$org" ] && [ "$org" != "built-in" ]; } || continue
-      [ -w "$org" ] && hit PYHIJACK "imported module '$mod' file WRITABLE: $org (cheatsheet 3.4)"
-      md=$(dirname "$org"); [ -w "$md" ] && hit PYHIJACK "imported module '$mod' dir writable: $md -> plant $mod.py (cheatsheet 3.4)"
-    done
-  fi
-done
+if echo "$SUDOL" | grep -iq python; then
+  while read -r sp; do
+    [ -w "$sp" ] && hit PYHIJACK "sudo-run script WRITABLE: $sp -> edit it directly (cheatsheet 3.4)"
+    sd=$(dirname "$sp"); [ -n "$sd" ] && [ -w "$sd" ] && hit PYHIJACK "dir of sudo-run script writable: $sd -> replace $sp"
+    if [ -r "$sp" ]; then
+      for mod in $(grep -oE '^[[:space:]]*(import|from)[[:space:]]+[a-zA-Z0-9_]+' "$sp" 2>/dev/null | awk '{print $NF}' | sort -u); do
+        org=$(python3 -c "import importlib.util as u;s=u.find_spec('$mod');print(s.origin if s and s.origin else '')" 2>/dev/null)
+        { [ -n "$org" ] && [ "$org" != "built-in" ]; } || continue
+        [ -w "$org" ] && hit PYHIJACK "imported module '$mod' file WRITABLE: $org (cheatsheet 3.4)"
+        md=$(dirname "$org"); [ -w "$md" ] && hit PYHIJACK "imported module '$mod' dir writable: $md -> plant $mod.py (cheatsheet 3.4)"
+      done
+    fi
+  done < <(echo "$SUDOL" | grep -iE 'python' | grep -oE '/[^ ]+\.py' | sort -u)
+fi
 # sys.path precedence (3.5) - a writable dir earlier on the path shadows a real module
-command -v python3 >/dev/null 2>&1 && python3 -c "import sys;[print(p) for p in sys.path if p]" 2>/dev/null | while read -r p; do
-  [ -d "$p" ] && [ -w "$p" ] && hit PYHIJACK "writable dir on python3 sys.path: $p -> shadow a module (cheatsheet 3.5)"
-done
+if command -v python3 >/dev/null 2>&1; then
+  while read -r p; do
+    [ -d "$p" ] && [ -w "$p" ] && hit PYHIJACK "writable dir on python3 sys.path: $p -> shadow a module (cheatsheet 3.5)"
+  done < <(python3 -c "import sys;[print(x) for x in sys.path if x]" 2>/dev/null)
+fi
 
 # ================= FAST CRED SPOTS =================
 sec "Quick cred spots (use --deep for full crawl)"
@@ -206,14 +254,13 @@ sec "Listening ports (local services)"
 if [ "$DEEP" = "1" ]; then
   sec "DEEP: credential & world-writable crawl"
   note "... config/secret grep (slow) ..."
-  grep -rIl --exclude-dir={proc,sys,snap} -iE '(password|passwd|pwd|secret|api[_-]?key|BEGIN (RSA|OPENSSH) PRIVATE KEY)' \
-    /etc /opt /srv /var/www /home 2>/dev/null | head -40 | while read -r f; do hit CREDS "secret in: $f"; done
+  while read -r f; do hit CREDS "secret in: $f"; done < <(grep -rIl --exclude-dir={proc,sys,snap} -iE '(password|passwd|pwd|secret|api[_-]?key|BEGIN (RSA|OPENSSH) PRIVATE KEY)' /etc /opt /srv /var/www /home 2>/dev/null | head -40)
   note "... writable files owned by root (highest value) ..."
-  find / -path /proc -prune -o -type f -perm -o+w -user root -print 2>/dev/null | grep -vE '^/(sys|proc)' | head -40 | while read -r f; do hit WRITABLE "root-owned world-writable file: $f"; done
+  while read -r f; do hit WRITABLE "root-owned world-writable file: $f"; done < <(find / -path /proc -prune -o -type f -perm -o+w -user root -print 2>/dev/null | grep -vE '^/(sys|proc)' | head -40)
   note "... world-writable directories ..."
-  find / -path /proc -prune -o -type d -perm -o+w -print 2>/dev/null | grep -vE '^/(tmp|var/tmp|dev|run|sys|proc)$' | head -40 | while read -r d; do note "world-writable dir: $d"; done
+  while read -r d; do note "world-writable dir: $d"; done < <(find / -path /proc -prune -o -type d -perm -o+w -print 2>/dev/null | grep -vE '^/(tmp|var/tmp|dev|run|sys|proc)$' | head -40)
   note "... readable logs with creds (adm-style) ..."
-  grep -rIl --exclude-dir=journal -iE 'pass(word)?|secret|token|api[_-]?key' /var/log 2>/dev/null | head -20 | while read -r f; do hit CREDS "creds in log: $f"; done
+  while read -r f; do hit CREDS "creds in log: $f"; done < <(grep -rIl --exclude-dir=journal -iE 'pass(word)?|secret|token|api[_-]?key' /var/log 2>/dev/null | head -20)
   note "... *.bak / *.old files ..."
   find / -path /proc -prune -o -type f \( -name '*.bak' -o -name '*.old' \) -readable -print 2>/dev/null | grep -vE '/(usr/share|snap|lib)/' | head -30 | while read -r f; do note "backup file: $f"; done
   sec "DEEP: installed packages (versions -> offline CVE matching)"
@@ -223,9 +270,18 @@ if [ "$DEEP" = "1" ]; then
 fi
 
 # ================= SUMMARY =================
-sec "SUMMARY - vectors found"
-if [ -n "$HITS" ]; then
-  for t in $(echo "$HITS" | tr ' ' '\n' | sort -u | grep .); do printf "  ${G}-> %s${X}\n" "$t"; done
+sec "SUMMARY - vectors found, best-first"
+uniq=$(echo "$HITS" | tr ' ' '\n' | sort -u | grep .)
+if [ -n "$uniq" ]; then
+  n=$(echo "$uniq" | wc -l | tr -d ' ')
+  printf "  ${G}Found %s vector(s) - work them top-down:${X}\n" "$n"
+  # best-first: sudo/SUID/caps/groups first, then service-ish vectors, cred hunting, container last
+  order="SUDO SUID CAP GROUP DOCKER SHADOW PASSWD CRON SO PYHIJACK LDPRELOAD LDPATH PYPATH SGID NFS LOGROTATE TMUX WRITABLE CREDS CONTAINER K8S"
+  for t in $order; do
+    echo "$uniq" | grep -qx "$t" && printf "  ${G}-> %-10s %s${X}\n" "$t" "$(label "$t")"
+  done
+  # safety net: any tag not in the ordered list
+  for t in $uniq; do echo " $order " | grep -q " $t " || printf "  ${G}-> %-10s${X}\n" "$t"; done
 else
   printf "  ${Y}No cheatsheet vector fired. Re-check sudo -l, SUID/GTFOBins, caps, and run --deep.${X}\n"
 fi
